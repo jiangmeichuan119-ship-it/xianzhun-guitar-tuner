@@ -1,250 +1,200 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-type GameState = "idle" | "playing" | "paused" | "gameover";
-type Entity = { x: number; y: number; r: number; speed: number; kind: "meteor" | "crystal"; spin: number };
-type Particle = { x: number; y: number; vx: number; vy: number; life: number; color: string; size: number };
+type GuitarString = { id: string; label: string; octave: number; frequency: number; description: string };
 
-const W = 720;
-const H = 920;
+const STRINGS: GuitarString[] = [
+  { id: "E2", label: "E", octave: 2, frequency: 82.41, description: "6 弦" },
+  { id: "A2", label: "A", octave: 2, frequency: 110, description: "5 弦" },
+  { id: "D3", label: "D", octave: 3, frequency: 146.83, description: "4 弦" },
+  { id: "G3", label: "G", octave: 3, frequency: 196, description: "3 弦" },
+  { id: "B3", label: "B", octave: 3, frequency: 246.94, description: "2 弦" },
+  { id: "E4", label: "E", octave: 4, frequency: 329.63, description: "1 弦" },
+];
 
-function roundedRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
-  ctx.beginPath();
-  ctx.roundRect(x, y, w, h, r);
+const NOTE_NAMES = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"];
+
+function detectPitch(buffer: Float32Array, sampleRate: number) {
+  let rms = 0;
+  for (const value of buffer) rms += value * value;
+  rms = Math.sqrt(rms / buffer.length);
+  if (rms < 0.012) return { frequency: 0, level: Math.min(100, rms * 900) };
+
+  let start = 0, end = buffer.length - 1;
+  const threshold = 0.18;
+  for (let i = 0; i < buffer.length / 2; i++) if (Math.abs(buffer[i]) < threshold) { start = i; break; }
+  for (let i = 1; i < buffer.length / 2; i++) if (Math.abs(buffer[buffer.length - i]) < threshold) { end = buffer.length - i; break; }
+  const signal = buffer.slice(start, end);
+  const correlations = new Float32Array(Math.floor(signal.length / 2));
+  let bestOffset = -1, bestCorrelation = 0, found = false;
+
+  const minOffset = Math.floor(sampleRate / 420);
+  const maxOffset = Math.min(Math.floor(sampleRate / 60), correlations.length - 1);
+  for (let offset = minOffset; offset <= maxOffset; offset++) {
+    let difference = 0;
+    for (let i = 0; i < correlations.length; i++) difference += Math.abs(signal[i] - signal[i + offset]);
+    const correlation = 1 - difference / correlations.length;
+    correlations[offset] = correlation;
+    if (correlation > 0.88 && correlation > bestCorrelation) {
+      found = true; bestCorrelation = correlation; bestOffset = offset;
+    } else if (found && correlation < bestCorrelation - 0.01) break;
+  }
+  if (bestOffset < 1) return { frequency: 0, level: Math.min(100, rms * 900) };
+  const prev = correlations[bestOffset - 1], current = correlations[bestOffset], next = correlations[bestOffset + 1];
+  const shift = (next - prev) / Math.max(0.0001, 2 * (2 * current - prev - next));
+  return { frequency: sampleRate / (bestOffset + shift), level: Math.min(100, rms * 900) };
+}
+
+function getNote(frequency: number, concertA: number) {
+  const midiFloat = 69 + 12 * Math.log2(frequency / concertA);
+  const midi = Math.round(midiFloat);
+  const target = concertA * Math.pow(2, (midi - 69) / 12);
+  return { name: NOTE_NAMES[(midi + 120) % 12], octave: Math.floor(midi / 12) - 1, target, cents: Math.round(1200 * Math.log2(frequency / target)) };
 }
 
 export default function Home() {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const stateRef = useRef<GameState>("idle");
-  const keys = useRef({ left: false, right: false });
-  const [state, setState] = useState<GameState>("idle");
-  const [score, setScore] = useState(0);
-  const [best, setBest] = useState(0);
-  const [combo, setCombo] = useState(1);
-  const [time, setTime] = useState(45);
-  const [muted, setMuted] = useState(false);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const frameRef = useRef<number>(0);
+  const historyRef = useRef<number[]>([]);
+  const [listening, setListening] = useState(false);
+  const [permissionError, setPermissionError] = useState("");
+  const [frequency, setFrequency] = useState(0);
+  const [level, setLevel] = useState(0);
+  const [concertA, setConcertA] = useState(440);
+  const [selectedString, setSelectedString] = useState("auto");
+  const [playingTone, setPlayingTone] = useState("");
+  const toneRef = useRef<{ oscillator: OscillatorNode; context: AudioContext } | null>(null);
 
-  useEffect(() => {
-    const saved = Number(localStorage.getItem("star-drift-best") || 0);
-    setBest(saved);
+  const detected = useMemo(() => frequency ? getNote(frequency, concertA) : null, [frequency, concertA]);
+  const targetString = STRINGS.find(string => string.id === selectedString);
+  const targetFrequency = targetString ? targetString.frequency * (concertA / 440) : detected?.target ?? 0;
+  const cents = frequency && targetFrequency ? Math.max(-50, Math.min(50, Math.round(1200 * Math.log2(frequency / targetFrequency)))) : 0;
+  const inTune = frequency > 0 && Math.abs(cents) <= 5;
+  const direction = !frequency ? "弹响一根弦" : inTune ? "音准正确" : cents < 0 ? "偏低 · 请调紧" : "偏高 · 请调松";
+
+  const stopListening = useCallback(() => {
+    cancelAnimationFrame(frameRef.current);
+    streamRef.current?.getTracks().forEach(track => track.stop());
+    streamRef.current = null;
+    audioContextRef.current?.close();
+    audioContextRef.current = null;
+    historyRef.current = [];
+    setListening(false); setFrequency(0); setLevel(0);
   }, []);
 
-  const beep = useCallback((frequency: number, duration: number, type: OscillatorType = "sine") => {
-    if (muted) return;
+  const startListening = useCallback(async () => {
+    setPermissionError("");
     try {
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error("当前浏览器不支持麦克风调音");
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, autoGainControl: false, noiseSuppression: false } });
       const AudioCtx = window.AudioContext || (window as typeof window & { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const audio = new AudioCtx();
-      const osc = audio.createOscillator();
-      const gain = audio.createGain();
-      osc.type = type;
-      osc.frequency.setValueAtTime(frequency, audio.currentTime);
-      gain.gain.setValueAtTime(0.08, audio.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + duration);
-      osc.connect(gain).connect(audio.destination);
-      osc.start();
-      osc.stop(audio.currentTime + duration);
-    } catch { /* audio is optional */ }
-  }, [muted]);
-
-  const startGame = useCallback(() => {
-    setScore(0); setCombo(1); setTime(45);
-    stateRef.current = "playing";
-    setState("playing");
-    beep(520, 0.12, "triangle");
-  }, [beep]);
-
-  const togglePause = useCallback(() => {
-    const next = stateRef.current === "paused" ? "playing" : stateRef.current === "playing" ? "paused" : stateRef.current;
-    stateRef.current = next;
-    setState(next);
+      const context = new AudioCtx();
+      const analyser = context.createAnalyser();
+      analyser.fftSize = 4096;
+      analyser.smoothingTimeConstant = 0;
+      context.createMediaStreamSource(stream).connect(analyser);
+      const buffer = new Float32Array(analyser.fftSize);
+      streamRef.current = stream; audioContextRef.current = context; setListening(true);
+      const analyze = () => {
+        analyser.getFloatTimeDomainData(buffer as Float32Array<ArrayBuffer>);
+        const result = detectPitch(buffer, context.sampleRate);
+        setLevel(result.level);
+        if (result.frequency >= 60 && result.frequency <= 450) {
+          historyRef.current.push(result.frequency);
+          if (historyRef.current.length > 5) historyRef.current.shift();
+          const sorted = [...historyRef.current].sort((a, b) => a - b);
+          setFrequency(sorted[Math.floor(sorted.length / 2)]);
+        } else if (result.frequency === 0) {
+          historyRef.current = [];
+          setFrequency(0);
+        }
+        frameRef.current = requestAnimationFrame(analyze);
+      };
+      analyze();
+    } catch (error) {
+      const message = error instanceof DOMException && error.name === "NotAllowedError" ? "需要允许麦克风权限才能识别音高" : error instanceof Error ? error.message : "无法启动麦克风";
+      setPermissionError(message); setListening(false);
+    }
   }, []);
 
-  useEffect(() => {
-    const onKey = (down: boolean) => (event: KeyboardEvent) => {
-      if (["ArrowLeft", "a", "A"].includes(event.key)) keys.current.left = down;
-      if (["ArrowRight", "d", "D"].includes(event.key)) keys.current.right = down;
-      if (down && event.key === " ") {
-        event.preventDefault();
-        if (stateRef.current === "idle" || stateRef.current === "gameover") startGame(); else togglePause();
-      }
-    };
-    const kd = onKey(true), ku = onKey(false);
-    window.addEventListener("keydown", kd); window.addEventListener("keyup", ku);
-    return () => { window.removeEventListener("keydown", kd); window.removeEventListener("keyup", ku); };
-  }, [startGame, togglePause]);
+  const stopTone = useCallback(() => {
+    if (!toneRef.current) return;
+    try { toneRef.current.oscillator.stop(); toneRef.current.context.close(); } catch { /* already stopped */ }
+    toneRef.current = null; setPlayingTone("");
+  }, []);
 
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    let raf = 0;
-    let previous = performance.now();
-    let elapsed = 0;
-    let spawn = 0;
-    let playerX = W / 2;
-    let currentScore = 0;
-    let currentCombo = 1;
-    let lastCrystal = 0;
-    let demoDir = 1;
-    let entities: Entity[] = [];
-    let particles: Particle[] = [];
-    const stars = Array.from({ length: 100 }, (_, i) => ({ x: (i * 83.7) % W, y: (i * 137.3) % H, s: 0.5 + (i % 5) * 0.35, z: 0.3 + (i % 7) * 0.12 }));
+  const playTone = useCallback((string: GuitarString) => {
+    if (playingTone === string.id) { stopTone(); return; }
+    stopTone();
+    const AudioCtx = window.AudioContext || (window as typeof window & { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const context = new AudioCtx();
+    const oscillator = context.createOscillator();
+    const gain = context.createGain();
+    oscillator.type = "triangle";
+    oscillator.frequency.value = string.frequency * (concertA / 440);
+    gain.gain.setValueAtTime(0.0001, context.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.13, context.currentTime + 0.04);
+    gain.gain.exponentialRampToValueAtTime(0.035, context.currentTime + 1.6);
+    oscillator.connect(gain).connect(context.destination); oscillator.start();
+    toneRef.current = { oscillator, context }; setPlayingTone(string.id);
+  }, [concertA, playingTone, stopTone]);
 
-    const burst = (x: number, y: number, color: string, count = 16) => {
-      for (let i = 0; i < count; i++) {
-        const a = Math.random() * Math.PI * 2, speed = 70 + Math.random() * 180;
-        particles.push({ x, y, vx: Math.cos(a) * speed, vy: Math.sin(a) * speed, life: 1, color, size: 2 + Math.random() * 5 });
-      }
-    };
+  useEffect(() => () => { stopListening(); stopTone(); }, [stopListening, stopTone]);
 
-    const resetRound = () => {
-      elapsed = 0; spawn = 0; playerX = W / 2; currentScore = 0; currentCombo = 1; lastCrystal = 0; entities = []; particles = [];
-    };
-
-    const finish = () => {
-      stateRef.current = "gameover"; setState("gameover");
-      setScore(Math.floor(currentScore));
-      setBest(prev => {
-        const next = Math.max(prev, Math.floor(currentScore));
-        localStorage.setItem("star-drift-best", String(next));
-        return next;
-      });
-      beep(125, 0.45, "sawtooth");
-    };
-
-    const drawShip = (x: number, y: number) => {
-      ctx.save(); ctx.translate(x, y);
-      const flame = 18 + Math.sin(performance.now() / 45) * 7;
-      const glow = ctx.createRadialGradient(0, 14, 2, 0, 14, 60);
-      glow.addColorStop(0, "rgba(86,240,255,.75)"); glow.addColorStop(1, "rgba(86,240,255,0)");
-      ctx.fillStyle = glow; ctx.fillRect(-65, -42, 130, 125);
-      ctx.fillStyle = "#ff4fd8"; ctx.beginPath(); ctx.moveTo(-10, 27); ctx.lineTo(0, 27 + flame); ctx.lineTo(10, 27); ctx.fill();
-      ctx.fillStyle = "#55edff"; ctx.beginPath(); ctx.moveTo(0, -38); ctx.lineTo(38, 30); ctx.lineTo(12, 22); ctx.lineTo(0, 34); ctx.lineTo(-12, 22); ctx.lineTo(-38, 30); ctx.closePath(); ctx.fill();
-      ctx.strokeStyle = "white"; ctx.lineWidth = 3; ctx.stroke();
-      ctx.fillStyle = "#101331"; ctx.beginPath(); ctx.ellipse(0, -8, 9, 17, 0, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = "#bafcff"; ctx.beginPath(); ctx.ellipse(0, -12, 4, 8, 0, 0, Math.PI * 2); ctx.fill();
-      ctx.restore();
-    };
-
-    const frame = (now: number) => {
-      const dt = Math.min((now - previous) / 1000, 0.034); previous = now;
-      const playing = stateRef.current === "playing";
-      if (playing) {
-        if (elapsed === 0) resetRound();
-        elapsed += dt; spawn -= dt;
-        const remaining = Math.max(0, 45 - elapsed);
-        setTime(Math.ceil(remaining));
-        if (remaining <= 0) finish();
-        const autoDemo = new URLSearchParams(location.search).has("demo");
-        if (autoDemo) {
-          if (playerX > W - 130) demoDir = -1;
-          if (playerX < 130) demoDir = 1;
-          playerX += demoDir * 210 * dt;
-        } else {
-          const dir = (keys.current.right ? 1 : 0) - (keys.current.left ? 1 : 0);
-          playerX += dir * 430 * dt;
-        }
-        playerX = Math.max(54, Math.min(W - 54, playerX));
-        if (spawn <= 0) {
-          spawn = Math.max(0.24, 0.58 - elapsed * 0.006);
-          const crystal = Math.random() < 0.28;
-          entities.push({ x: 48 + Math.random() * (W - 96), y: -50, r: crystal ? 18 : 25 + Math.random() * 18, speed: (crystal ? 230 : 200) + Math.random() * 150 + elapsed * 2.2, kind: crystal ? "crystal" : "meteor", spin: Math.random() * 6 });
-        }
-        entities.forEach(e => { e.y += e.speed * dt; e.spin += dt * 2.5; });
-        for (let i = entities.length - 1; i >= 0; i--) {
-          const e = entities[i];
-          if (Math.hypot(e.x - playerX, e.y - 820) < e.r + 26) {
-            if (e.kind === "crystal") {
-              currentCombo = now - lastCrystal < 2400 ? Math.min(8, currentCombo + 1) : 2;
-              lastCrystal = now; currentScore += 100 * currentCombo;
-              setScore(Math.floor(currentScore)); setCombo(currentCombo); burst(e.x, e.y, "#ffe85c", 22); beep(620 + currentCombo * 55, .09, "triangle");
-              entities.splice(i, 1);
-            } else {
-              burst(playerX, 820, "#ff4f75", 42); currentScore = Math.max(0, currentScore - 180); setScore(Math.floor(currentScore)); currentCombo = 1; setCombo(1);
-              entities.splice(i, 1); beep(90, .24, "square");
-            }
-          } else if (e.y > H + 60) entities.splice(i, 1);
-        }
-        currentScore += dt * 12 * currentCombo;
-        setScore(Math.floor(currentScore));
-      } else if (stateRef.current === "idle" || stateRef.current === "gameover") {
-        elapsed = 0;
-      }
-      particles.forEach(p => { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 90 * dt; p.life -= dt * 1.5; });
-      particles = particles.filter(p => p.life > 0);
-
-      const bg = ctx.createLinearGradient(0, 0, 0, H); bg.addColorStop(0, "#080b2a"); bg.addColorStop(.55, "#10144b"); bg.addColorStop(1, "#180b36"); ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
-      const nebula = ctx.createRadialGradient(W * .72, H * .32, 10, W * .72, H * .32, 360); nebula.addColorStop(0, "rgba(191,63,255,.18)"); nebula.addColorStop(1, "rgba(48,28,100,0)"); ctx.fillStyle = nebula; ctx.fillRect(0, 0, W, H);
-      stars.forEach((s, i) => { const y = (s.y + now * .035 * s.z) % H; ctx.globalAlpha = .35 + Math.sin(now * .002 + i) * .25; ctx.fillStyle = i % 7 === 0 ? "#ff7ddf" : "#d8fbff"; ctx.beginPath(); ctx.arc(s.x, y, s.s, 0, Math.PI * 2); ctx.fill(); }); ctx.globalAlpha = 1;
-      ctx.strokeStyle = "rgba(85,237,255,.10)"; ctx.lineWidth = 2;
-      for (let y = H * .54; y < H; y += 58) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
-      for (let x = -W; x <= W * 2; x += 90) { ctx.beginPath(); ctx.moveTo(W / 2, H * .54); ctx.lineTo(x, H); ctx.stroke(); }
-
-      entities.forEach(e => {
-        ctx.save(); ctx.translate(e.x, e.y); ctx.rotate(e.spin);
-        if (e.kind === "crystal") {
-          ctx.shadowColor = "#ffe85c"; ctx.shadowBlur = 28; ctx.fillStyle = "#ffe85c"; ctx.beginPath();
-          for (let i = 0; i < 8; i++) { const a = i * Math.PI / 4, r = i % 2 ? e.r * .45 : e.r; ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r); } ctx.closePath(); ctx.fill();
-          ctx.strokeStyle = "white"; ctx.lineWidth = 2; ctx.stroke();
-        } else {
-          ctx.shadowColor = "#a64cff"; ctx.shadowBlur = 18; ctx.fillStyle = "#4c397d"; ctx.beginPath();
-          for (let i = 0; i < 9; i++) { const a = i * Math.PI * 2 / 9, r = e.r * (.78 + Math.random() * .2); ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r); } ctx.closePath(); ctx.fill();
-          ctx.strokeStyle = "#a98cff"; ctx.lineWidth = 3; ctx.stroke(); ctx.fillStyle = "#27214f"; ctx.beginPath(); ctx.arc(-e.r * .2, -e.r * .12, e.r * .22, 0, Math.PI * 2); ctx.fill();
-        } ctx.restore();
-      });
-      particles.forEach(p => { ctx.globalAlpha = p.life; ctx.fillStyle = p.color; ctx.fillRect(p.x, p.y, p.size, p.size); }); ctx.globalAlpha = 1;
-      drawShip(playerX, 820);
-
-      if (stateRef.current === "paused") { ctx.fillStyle = "rgba(5,7,28,.65)"; ctx.fillRect(0, 0, W, H); ctx.fillStyle = "white"; ctx.font = "700 50px Arial"; ctx.textAlign = "center"; ctx.fillText("已暂停", W / 2, H / 2); ctx.font = "24px Arial"; ctx.fillStyle = "#9df6ff"; ctx.fillText("按空格继续航行", W / 2, H / 2 + 48); }
-      raf = requestAnimationFrame(frame);
-    };
-    raf = requestAnimationFrame(frame);
-    return () => cancelAnimationFrame(raf);
-  }, [beep]);
-
-  const touch = (direction: "left" | "right", active: boolean) => { keys.current[direction] = active; };
-
+  const gaugeAngle = cents * 1.42;
   return (
-    <main className="shell">
-      <section className="intro">
-        <div className="eyebrow"><span /> CODEX ARCADE · 001</div>
-        <h1>星轨<br/><em>穿梭</em></h1>
-        <p className="lead">在坍缩的星河里，活过最后 45 秒。收集星晶，避开陨石，让连击成为你的推进器。</p>
-        <div className="rules">
-          <div><b>← →</b><span>驾驶飞船</span></div>
-          <div><b>✦</b><span>星晶加分</span></div>
-          <div><b>SPACE</b><span>开始 / 暂停</span></div>
+    <main className="tuner-shell">
+      <header className="topbar">
+        <a className="brand" href="#top" aria-label="弦准调音器首页"><span>弦</span><div>弦准<small>STRING TRUE</small></div></a>
+        <div className="top-status"><span className={listening ? "live" : ""} />{listening ? "正在聆听" : "麦克风未开启"}</div>
+        <button className="calibration" onClick={() => setConcertA(value => value >= 448 ? 432 : value + 1)} aria-label="调整 A4 校准频率">A4 = {concertA} Hz <span>↻</span></button>
+      </header>
+
+      <section className="hero" id="top">
+        <div className="copy">
+          <p className="kicker">ACOUSTIC INSTRUMENT TOOL · 01</p>
+          <h1>听见每一次<br/><em>恰到好处</em>的振动</h1>
+          <p>专业级吉他调音器，直接在浏览器里分析声音。无需下载，无需连接线，只需弹响琴弦。</p>
+          <div className="privacy"><span>⌁</span><div><b>声音只在你的设备上处理</b><small>不会录音，也不会上传任何音频</small></div></div>
         </div>
-        <div className="signature">A tiny game designed & built by Codex.</div>
+
+        <div className={`tuner ${inTune ? "is-tuned" : ""}`}>
+          <div className="tuner-head"><span>CHROMATIC TUNER</span><span>{selectedString === "auto" ? "AUTO" : `LOCK · ${selectedString}`}</span></div>
+          <div className="gauge">
+            <div className="scale-labels"><span>♭ 50</span><span>♭ 25</span><span>0</span><span>♯ 25</span><span>♯ 50</span></div>
+            <div className="arc"><i className="sweet-spot" />{Array.from({length: 21}, (_, index) => <i key={index} className="tick" style={{ "--tick": index } as React.CSSProperties} />)}</div>
+            <div className="needle" style={{ transform: `translateX(-50%) rotate(${gaugeAngle}deg)` }}><span /></div>
+            <div className="note-readout">
+              <span className="hz">{frequency ? `${frequency.toFixed(1)} Hz` : "— Hz"}</span>
+              <strong>{targetString?.label ?? detected?.name ?? "—"}<sup>{targetString?.octave ?? detected?.octave ?? ""}</sup></strong>
+              <b className={inTune ? "correct" : ""}>{direction}</b>
+              <small>{frequency ? `${cents > 0 ? "+" : ""}${cents} cents` : "等待声音"}</small>
+            </div>
+          </div>
+          <div className="input-meter"><span>INPUT</span><div>{Array.from({length: 18}, (_, index) => <i key={index} className={index / 18 * 100 < level ? "active" : ""} />)}</div><b>{level > 4 ? "GOOD" : "LOW"}</b></div>
+          {permissionError && <p className="error" role="alert">{permissionError}</p>}
+          <button className={`listen ${listening ? "stop" : ""}`} onClick={listening ? stopListening : startListening}><span>{listening ? "■" : "●"}</span>{listening ? "停止聆听" : "开启麦克风"}</button>
+        </div>
       </section>
 
-      <section className="cabinet" aria-label="星轨穿梭小游戏">
-        <div className="cabinet-top"><span>STAR / DRIFT</span><button className="sound" onClick={() => setMuted(v => !v)} aria-label={muted ? "打开声音" : "关闭声音"}>{muted ? "◌" : "◉"}</button></div>
-        <div className="stats">
-          <div><small>得分</small><strong>{String(score).padStart(5, "0")}</strong></div>
-          <div className="combo"><small>连击</small><strong>×{combo}</strong></div>
-          <div><small>时间</small><strong>{String(time).padStart(2, "0")}<i>s</i></strong></div>
-        </div>
-        <div className="screen">
-          <canvas ref={canvasRef} width={W} height={H} aria-label="游戏画面：驾驶飞船躲避陨石并收集星晶" />
-          {(state === "idle" || state === "gameover") && (
-            <div className="overlay">
-              <div className="orbit"><span>✦</span></div>
-              <p>{state === "gameover" ? "本次航行结束" : "准备进入星轨"}</p>
-              {state === "gameover" && <div className="final-score">{score}<small>PTS</small></div>}
-              <button onClick={startGame}>{state === "gameover" ? "再飞一次" : "开始航行"}<span>↗</span></button>
-              <small>或按空格键</small>
-            </div>
-          )}
-        </div>
-        <div className="controls">
-          <button onPointerDown={() => touch("left", true)} onPointerUp={() => touch("left", false)} onPointerLeave={() => touch("left", false)} aria-label="向左移动">←</button>
-          <div className="best"><small>最佳纪录</small><b>{String(best).padStart(5, "0")}</b></div>
-          <button onPointerDown={() => touch("right", true)} onPointerUp={() => touch("right", false)} onPointerLeave={() => touch("right", false)} aria-label="向右移动">→</button>
+      <section className="strings-section" aria-labelledby="strings-title">
+        <div className="section-heading"><div><p>STANDARD TUNING · E A D G B E</p><h2 id="strings-title">选择琴弦，或让它自动识别</h2></div><button className={selectedString === "auto" ? "selected" : ""} onClick={() => setSelectedString("auto")}>自动识别 <span>✦</span></button></div>
+        <div className="strings">
+          {STRINGS.map((string, index) => (
+            <article key={string.id} className={selectedString === string.id ? "selected" : ""} onClick={() => setSelectedString(string.id)}>
+              <div className="string-line" style={{ "--weight": `${2 + (5 - index) * .7}px` } as React.CSSProperties} />
+              <div className="string-number">{6 - index}</div>
+              <strong>{string.label}<sup>{string.octave}</sup></strong>
+              <div className="string-meta"><span>{string.description}</span><b>{(string.frequency * concertA / 440).toFixed(2)} Hz</b></div>
+              <button onClick={event => { event.stopPropagation(); playTone(string); }} aria-label={`${playingTone === string.id ? "停止" : "播放"}${string.id}参考音`}>{playingTone === string.id ? "■" : "▶"}</button>
+            </article>
+          ))}
         </div>
       </section>
+
+      <footer><span>为标准六弦吉他设计</span><span>建议在安静环境中使用 · 距离琴体 20–40 cm</span></footer>
     </main>
   );
 }
